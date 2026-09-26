@@ -16,3 +16,4 @@ slurm/
 .venv/
 .reasonix/
 ocr/
+logs/

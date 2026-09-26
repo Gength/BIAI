@@ -11,6 +11,7 @@ import torch
 from torch.utils.data import Dataset
 from datasets import load_dataset
 from scipy.sparse import coo_matrix
+from paths import OUTPUT_DIR
 
 opt = ["O0", "O1", "O2", "O3"]
 architectures = ["x64", "arm64"]  # paper: x86-64 & ARM
@@ -44,7 +45,7 @@ class FunctionDataset(Dataset):
             "json",
             data_files=dataset_path,
             split="train",
-            cache_dir=os.path.join(".", "outputs", "cache"),
+            cache_dir=os.path.join(OUTPUT_DIR, "cache"),
             keep_in_memory=False,
         )
         with open(function_idx_mapping_path, "rb") as f:
@@ -76,7 +77,7 @@ class FunctionPairDataset(Dataset):
             "json",
             data_files=dataset_path,
             split="train",
-            cache_dir=os.path.join(".", "outputs", "cache"),
+            cache_dir=os.path.join(OUTPUT_DIR, "cache"),
             keep_in_memory=False,
         )
         with open(function_idx_mapping_path, "rb") as f:
@@ -157,7 +158,7 @@ class Task2Dataset(Dataset):
             "json",
             data_files=dataset_path,
             split="train",
-            cache_dir=os.path.join(".", "outputs", "cache"),
+            cache_dir=os.path.join(OUTPUT_DIR, "cache"),
             keep_in_memory=False,
         )
         with open(function_idx_mapping_path, "rb") as f:

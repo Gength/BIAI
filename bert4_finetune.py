@@ -13,18 +13,19 @@ from models.bert import BERTForPretraining
 from models.checkpoint_utils import backup_existing, clear_completion_marker
 from models.model import CFGFusionModel
 from models.graph_dataset import FunctionPairDataset
-from models.finetune_trainer import BERTFinetuneTrainer
+from models.trainer import BERTFinetuneTrainer
+from paths import OUTPUT_DIR
 
 
 class Config:
     # --- data ---
-    vocab_file = os.path.join("outputs", "baseline-vocab.txt")
+    vocab_file = os.path.join(OUTPUT_DIR, "baseline-vocab.txt")
     train_pool = None   # set from --task1_opt
-    train_jsonl = os.path.join("outputs", "baseline-train.jsonl")
-    train_mapping = os.path.join("outputs", "train-function-idx-mapping.pkl")
+    train_jsonl = os.path.join(OUTPUT_DIR, "baseline-train.jsonl")
+    train_mapping = os.path.join(OUTPUT_DIR, "train-function-idx-mapping.pkl")
     val_pool = None     # set from --task1_opt
-    val_jsonl = os.path.join("outputs", "baseline-val.jsonl")
-    val_mapping = os.path.join("outputs", "val-function-idx-mapping.pkl")
+    val_jsonl = os.path.join(OUTPUT_DIR, "baseline-val.jsonl")
+    val_mapping = os.path.join(OUTPUT_DIR, "val-function-idx-mapping.pkl")
 
     # --- model ---
     seq_len = 128
@@ -32,7 +33,8 @@ class Config:
     mpnn_readout_dim = 64
     cnn_out = 32
     graph_hidden_dim = 64
-    checkpoint_node_threshold = 1536
+    checkpoint_node_threshold = 6000
+    order_batch_area_budget = 10_000_000
 
     # --- training ---
     batch_size = 10           # paper effective batch, now executed as one logical batch
@@ -43,16 +45,18 @@ class Config:
     betas = (0.9, 0.999)
     margin = 0.0
     seed = 42
-    num_workers = 2            # 2 workers 并行 tokenize（4 个会爆 15GB RAM）；内存 ~7GB 安全
-    prefetch_factor = 2        # same queued sample count as the old 2x4x5 setup
-    node_budget = 4000         # up to two worst-case 1000+1000 pairs per launch
+    num_workers = 8            # 175GB host RAM / 32 CPU allocation
+    prefetch_factor = 4
+    node_budget = 20_000       # full worst-case logical batch: 10*(1000+1000)
     timing_interval = 200      # report loader wait vs GPU compute during long epochs
 
     # --- misc ---
     device = "cuda"          # falls back to CPU automatically
     use_amp = True
-    pretrained_path = os.path.join("outputs", "bert4-pretrain-hf", "bert-best")
-    checkpoint_save_path = os.path.join("outputs", "bert4-finetune-hf")
+    amp_dtype = "bfloat16"
+    fused_adam = True
+    pretrained_path = os.path.join(OUTPUT_DIR, "bert4-pretrain-hf", "bert-best")
+    checkpoint_save_path = os.path.join(OUTPUT_DIR, "bert4-finetune-hf")
 
 
 if __name__ == "__main__":
@@ -67,16 +71,16 @@ if __name__ == "__main__":
     if args.epochs is not None:
         config.epochs = args.epochs
     config.train_pool = os.path.join(
-        "outputs", f"task1-{args.task1_opt}-train-function_pool.csv")
+        OUTPUT_DIR, f"task1-{args.task1_opt}-train-function_pool.csv")
     config.val_pool = os.path.join(
-        "outputs", f"task1-{args.task1_opt}-val-function_pool.csv")
+        OUTPUT_DIR, f"task1-{args.task1_opt}-val-function_pool.csv")
     config.task1_opt = args.task1_opt
     config.val_anchor_pool = os.path.join(
-        "outputs", "task2-x64-val-functions.pkl")
+        OUTPUT_DIR, "task2-x64-val-functions.pkl")
     config.val_candidate_pool = os.path.join(
-        "outputs", "task2-arm64-val-functions.pkl")
+        OUTPUT_DIR, "task2-arm64-val-functions.pkl")
     config.checkpoint_save_path = os.path.join(
-        "outputs", f"bert4-finetune-hf-{args.task1_opt}")
+        OUTPUT_DIR, f"bert4-finetune-hf-{args.task1_opt}")
 
     tokenizer = AsmTokenizer(vocab_file=config.vocab_file)
     print(f"Vocab size: {len(tokenizer.vocab)}")
@@ -105,6 +109,7 @@ if __name__ == "__main__":
         cnn_out=config.cnn_out,
         hidden_dim=config.graph_hidden_dim,
         checkpoint_node_threshold=config.checkpoint_node_threshold,
+        order_batch_area_budget=config.order_batch_area_budget,
     )
     print(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
 

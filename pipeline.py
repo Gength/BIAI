@@ -8,10 +8,13 @@ Runs the whole Order-Matters flow:
 Idempotent: a stage is skipped iff its artifact exists AND is newer than the
 pre-trained checkpoint (so re-running after a pretrain re-run re-does every
 downstream stage automatically). Failed stages exit non-zero and can be
-resumed by re-running this script.
+resumed by re-running this script.  When a previous run was interrupted after
+source changes, use ``--resume`` to trust the completed-stage markers from
+that run and continue at the first incomplete stage.
 
 Usage:
     uv run python pipeline.py                 # run everything (resumable)
+    uv run python pipeline.py --resume        # continue an interrupted run
     uv run python pipeline.py --force pretrain  # force one stage
 """
 import argparse
@@ -23,10 +26,12 @@ import re
 import subprocess
 import sys
 import time
+from paths import BASELINE_DIR, OUTPUT_DIR
+
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(ROOT, "outputs")
-LOG_DIR = os.path.join(OUT, "pipeline-logs")
+OUT = OUTPUT_DIR
+LOG_DIR = os.environ.get("BIAI_LOG_DIR", os.path.join(ROOT, "logs"))
 RESULT_DIR = os.path.join(OUT, "results")
 
 PRETRAIN_MARK = os.path.join(OUT, "bert4-pretrain-hf", "bert-best", "pytorch_model.bin")
@@ -62,14 +67,97 @@ def _completed_after(artifact, marker, dependencies):
             and _newer_than_all(marker, dependencies))
 
 
+def _result_complete(result_name, expected):
+    """Return whether a metric result is structurally usable.
+
+    Result files do not have a separate completion marker, so validate the
+    small JSON payload when ``--resume`` asks us to trust a prior run.
+    """
+    try:
+        with open(result_path(result_name), encoding="utf-8") as f:
+            value = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return False
+    return expected.issubset(value) and all(
+        isinstance(value[key], (int, float)) for key in expected)
+
+
+def stage_complete(name):
+    """Check completion without consulting current source/data mtimes.
+
+    This is deliberately weaker than :func:`stage_ready`.  It is used only by
+    the explicit ``--resume`` recovery mode, where the user is asserting that
+    the existing artifacts belong to the interrupted experiment.  A missing
+    training marker means that a timeout/kill interrupted that stage, even if
+    a best-so-far weight file exists.
+    """
+    baseline_files = glob.glob(os.path.join(BASELINE_DIR, "*.pkl"))
+    if name == "normalize":
+        return (len(baseline_files) >= 1000
+                and os.path.exists(os.path.join(BASELINE_DIR,
+                                                "normalize-done.json")))
+    if name == "split":
+        required = [
+            "baseline-vocab.txt", "binary-project-map.json",
+            "baseline-train.jsonl", "baseline-val.jsonl",
+            "baseline-test.jsonl", "train-function-idx-mapping.pkl",
+            "val-function-idx-mapping.pkl", "test-function-idx-mapping.pkl",
+        ]
+        required += [
+            f"task1-{opt}-{split}-function_pool.csv"
+            for opt in ("o2", "o3")
+            for split in ("train", "val", "test")
+        ]
+        required += [
+            f"task2-{arch}-{split}-functions.pkl"
+            for arch in ("x64", "arm64")
+            for split in ("train", "val", "test")
+        ]
+        return all(os.path.exists(os.path.join(OUT, path)) for path in required)
+    if name == "pretrain":
+        return (os.path.exists(PRETRAIN_MARK)
+                and os.path.exists(os.path.join(
+                    OUT, "bert4-pretrain-hf", "train-done.json")))
+    if name == "finetune-o2":
+        return _checkpoint_and_marker_complete(
+            FT_O2, os.path.join(OUT, "bert4-finetune-hf-o2",
+                                "train-done.json"))
+    if name == "finetune-o3":
+        return _checkpoint_and_marker_complete(
+            FT_O3, os.path.join(OUT, "bert4-finetune-hf-o3",
+                                "train-done.json"))
+    if name == "task2-x64":
+        return _checkpoint_and_marker_complete(
+            T2_X64, os.path.join(OUT, "bert4-task2-hf",
+                                 "train-done-x64.json"))
+    if name == "task2-arm64":
+        return _checkpoint_and_marker_complete(
+            T2_ARM64, os.path.join(OUT, "bert4-task2-hf",
+                                   "train-done-arm64.json"))
+    if name == "eval-o2":
+        return _result_complete("task1-o2", {"mrr10", "rank1"})
+    if name == "eval-o3":
+        return _result_complete("task1-o3", {"mrr10", "rank1"})
+    if name == "eval-task2-x64":
+        return _result_complete("task2-x64", {"accuracy"})
+    if name == "eval-task2-arm64":
+        return _result_complete("task2-arm64", {"accuracy"})
+    raise KeyError(f"unknown pipeline stage: {name}")
+
+
+def _checkpoint_and_marker_complete(checkpoint, marker):
+    """A training stage is complete only after its marker was written."""
+    return os.path.exists(checkpoint) and os.path.exists(marker)
+
+
 def stage_ready(name):
     """Artifact check per stage (None = not runnable yet, see stages below)."""
-    baseline_files = glob.glob(os.path.join(ROOT, "baseline", "*.pkl"))
+    # The precomputed baseline is mounted outside the code checkout. Its marker
+    # is input provenance, so source-code mtime must not trigger re-extraction.
+    baseline_files = glob.glob(os.path.join(BASELINE_DIR, "*.pkl"))
     normalize_ready = (
         len(baseline_files) >= 1000
-        and _newer_than_all(
-            os.path.join(ROOT, "baseline", "normalize-done.json"),
-            [os.path.join(ROOT, "normalize_instr.py")])
+        and os.path.exists(os.path.join(BASELINE_DIR, "normalize-done.json"))
     )
     split_marker = os.path.join(OUT, "baseline-vocab.txt")
     split_dependencies = [os.path.join(ROOT, "split_dataset.py")]
@@ -91,7 +179,7 @@ def stage_ready(name):
         "tokenizer.py", "trainer.py")
     graph_sources = model_sources(
         "batch_sampler.py", "bert.py", "checkpoint_utils.py", "collatefn.py",
-        "dataset.py", "finetune_trainer.py", "graph_dataset.py", "model.py",
+        "dataset.py", "graph_dataset.py", "model.py",
         "retrieval.py", "tokenizer.py", "trainer.py")
     task2_sources = model_sources(
         "batch_sampler.py", "bert.py", "checkpoint_utils.py", "dataset.py",
@@ -140,10 +228,14 @@ def stage_ready(name):
     return checks[name]
 
 
-def run_stage(name, cmd, force=False):
-    if stage_ready(name) and not force:
-        print(f"[pipeline] skip {name} (artifact up to date)")
-        return True
+def run_stage(name, cmd, force=False, resume=False):
+    if not force:
+        if stage_ready(name):
+            print(f"[pipeline] skip {name} (artifact up to date)")
+            return False
+        if resume and stage_complete(name):
+            print(f"[pipeline] skip {name} (resume: completed marker)")
+            return False
     os.makedirs(LOG_DIR, exist_ok=True)
     print(f"[pipeline] === {name} ===", flush=True)
     t0 = time.time()
@@ -163,10 +255,14 @@ def run_stage(name, cmd, force=False):
     return True
 
 
-def run_eval(name, result_name, cmd, force=False):
-    if stage_ready(name) and not force:
-        print(f"[pipeline] skip {name} (artifact up to date)")
-        return
+def run_eval(name, result_name, cmd, force=False, resume=False):
+    if not force:
+        if stage_ready(name):
+            print(f"[pipeline] skip {name} (artifact up to date)")
+            return False
+        if resume and stage_complete(name):
+            print(f"[pipeline] skip {name} (resume: completed result)")
+            return False
     os.makedirs(RESULT_DIR, exist_ok=True)
     print(f"[pipeline] === {name} ===", flush=True)
     env = os.environ.copy()
@@ -200,13 +296,24 @@ def run_eval(name, result_name, cmd, force=False):
     with open(result_path(result_name), "w") as f:
         json.dump(metrics, f, indent=2)
     print(f"[pipeline] {name}: {metrics}", flush=True)
+    return True
 
 
 def main():
     parser = argparse.ArgumentParser(description="One-command reproduction pipeline")
     parser.add_argument("--force", default=None,
                         help="force a single stage to re-run (e.g. pretrain)")
+    parser.add_argument(
+        "--resume", action="store_true",
+        help=("continue an interrupted experiment from completed-stage "
+              "markers, ignoring current mtime freshness for stages before "
+              "the first stage that must run"),
+    )
     args = parser.parse_args()
+
+    if args.resume:
+        print("[pipeline] recovery mode: trusting completed-stage markers",
+              flush=True)
 
     stages = [
         ("normalize", ["uv", "run", "python", "normalize_instr.py", "--force"]),
@@ -242,13 +349,23 @@ def main():
                              "--platform", "arm64", "--eval"]),
     }
 
+    # In recovery mode, stale-but-complete stages before the first incomplete
+    # stage are trusted.  Once a stage actually runs, normal dependency/mtime
+    # invalidation resumes for all downstream stages so a regenerated upstream
+    # artifact cannot silently coexist with an old downstream model.
+    recovery_open = bool(args.resume)
     for name, cmd in stages:
         force = (args.force == name)
         if name in eval_cmds:
             result_name, eval_command = eval_cmds[name]
-            run_eval(name, result_name, eval_command, force=force)
+            ran = run_eval(name, result_name, eval_command, force=force,
+                           resume=recovery_open)
         elif cmd is not None:
-            run_stage(name, cmd, force=force)
+            ran = run_stage(name, cmd, force=force, resume=recovery_open)
+        else:
+            continue
+        if ran:
+            recovery_open = False
 
     # Summary
     print("\n[pipeline] ================= SUMMARY =================")

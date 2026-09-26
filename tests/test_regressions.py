@@ -9,13 +9,17 @@ import torch.nn as nn
 from scipy.sparse import coo_matrix
 from torch.utils.data import Dataset
 
-from bert4_task2 import collate as task2_collate, run_epoch as run_task2_epoch
+from bert4_finetune import Config as Task1Config
+from bert4_task2 import (
+    Config as Task2Config, _pack_by_node_budget,
+    collate as task2_collate, run_epoch as run_task2_epoch,
+)
 from models.collatefn import MLMCollateFn
 from models.model import CFGFusionModel
 from models.retrieval import build_retrieval_sets
 from models.tokenizer import AsmTokenizer
 from models.batch_sampler import WorkloadBatchSampler
-from models.finetune_trainer import BERTFinetuneTrainer
+from models.trainer import BERTFinetuneTrainer
 from models.graph_dataset import _encode_blocks
 from normalize_instr import discover_binary_paths
 
@@ -194,7 +198,7 @@ class FinetuneTrainerTests(unittest.TestCase):
             config = SimpleNamespace(
                 device="cpu", lr=1e-4, betas=(0.9, 0.999),
                 weight_decay=0.0, margin=0.0, use_amp=False,
-                grad_accum=2, checkpoint_save_path=checkpoint_dir,
+                grad_accum=2, epochs=1, checkpoint_save_path=checkpoint_dir,
                 num_workers=0, batch_size=2, seed=3, use_bucketing=True,
                 node_budget=100,
             )
@@ -281,6 +285,30 @@ class Task2BatchTests(unittest.TestCase):
         self.assertEqual(optimizer.step_count, 1)
         self.assertGreaterEqual(loss, 0.0)
         self.assertGreaterEqual(accuracy, 0.0)
+
+
+class H100ProfileTests(unittest.TestCase):
+    def test_task1_worst_case_logical_batch_is_not_split(self):
+        anchors = [torch.empty((1000, 1), dtype=torch.long) for _ in range(10)]
+        targets = [torch.empty((1000, 1), dtype=torch.long) for _ in range(10)]
+        groups = BERTFinetuneTrainer._pack_by_budget(
+            None, anchors, [None] * 10, targets, [None] * 10,
+            torch.ones(10), Task1Config.node_budget)
+
+        self.assertEqual(Task1Config.node_budget, 20_000)
+        self.assertEqual(Task1Config.checkpoint_node_threshold, 6000)
+        self.assertEqual(Task1Config.order_batch_area_budget, 10_000_000)
+        self.assertEqual(len(groups), 1)
+
+    def test_task2_worst_case_logical_batch_is_not_split(self):
+        ids = [torch.empty((1000, 1), dtype=torch.long) for _ in range(10)]
+        groups = _pack_by_node_budget(
+            ids, [None] * 10, torch.arange(10), Task2Config.node_budget)
+
+        self.assertEqual(Task2Config.node_budget, 10_000)
+        self.assertEqual(Task2Config.checkpoint_node_threshold, 6000)
+        self.assertEqual(Task2Config.order_batch_area_budget, 10_000_000)
+        self.assertEqual(len(groups), 1)
 
 
 if __name__ == "__main__":

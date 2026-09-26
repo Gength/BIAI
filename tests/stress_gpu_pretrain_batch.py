@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 import torch
 
 from models.bert import BERTForPretraining, build_bert_config
+from models.trainer import _configure_cuda_backend
 
 
 def gib(value):
@@ -26,6 +27,8 @@ def main():
         print("CUDA is not available", file=sys.stderr)
         return 3
     device = torch.device("cuda")
+    _configure_cuda_backend(device)
+    amp_dtype = torch.bfloat16
     vocab_size = 967
     seq_len = 128
     # BIG: batch_size=32, max_samples=16 positives/function plus an equal
@@ -35,8 +38,9 @@ def main():
         vocab_size=vocab_size, seq_len=seq_len, d_model=128,
         n_layers=12, heads=8, ff_dim=256)
     model = BERTForPretraining(config, num_gc_classes=8).to(device).train()
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
-    scaler = torch.amp.GradScaler("cuda")
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-4, fused=True)
+    scaler = torch.amp.GradScaler(
+        "cuda", enabled=False)
     input_ids = torch.randint(
         5, vocab_size, (samples, seq_len), device=device)
     attention_mask = torch.ones_like(input_ids)
@@ -49,7 +53,7 @@ def main():
     free_before, total_memory = torch.cuda.mem_get_info(device)
     optimizer.zero_grad(set_to_none=True)
     try:
-        with torch.amp.autocast("cuda"):
+        with torch.amp.autocast("cuda", dtype=amp_dtype):
             output = model(
                 input_ids, attention_mask=attention_mask,
                 token_type_ids=token_type_ids, big_labels=labels)
@@ -80,6 +84,8 @@ def main():
         "allocator": os.environ["PYTORCH_CUDA_ALLOC_CONF"],
         "gradient_checkpointing": model.bert.is_gradient_checkpointing,
         "loss": float(loss.detach()),
+        "amp_dtype": "bfloat16",
+        "fused_adam": True,
         "total_memory_gib": gib(total_memory),
         "free_before_gib": gib(free_before),
         "free_after_gib": gib(free_after),

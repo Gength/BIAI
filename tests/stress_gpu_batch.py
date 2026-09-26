@@ -2,7 +2,8 @@
 
 Run with the same allocator setting as train.sh:
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False \
-      uv run python tests/stress_gpu_batch.py --nodes 1000
+      uv run python tests/stress_gpu_batch.py --nodes 1000 --pairs 10
+The defaults otherwise run a faster one-pair production-profile check.
 """
 import argparse
 import json
@@ -26,6 +27,7 @@ import torch.nn.functional as F
 
 from models.bert import BERTForPretraining, build_bert_config
 from models.model import CFGFusionModel
+from models.trainer import _configure_cuda_backend
 
 
 def gib(value):
@@ -49,7 +51,10 @@ def main():
     parser.add_argument("--pairs", type=int, default=1)
     parser.add_argument("--seq-len", type=int, default=128)
     parser.add_argument("--vocab-size", type=int, default=967)
-    parser.add_argument("--checkpoint-threshold", type=int, default=1536)
+    parser.add_argument("--checkpoint-threshold", type=int, default=6000)
+    parser.add_argument("--order-area-budget", type=int, default=10_000_000)
+    parser.add_argument("--amp-dtype", choices=["bfloat16", "float16"],
+                        default="bfloat16")
     parser.add_argument("--no-gradient-checkpointing", action="store_true")
     args = parser.parse_args()
     target_nodes = args.target_nodes or args.nodes
@@ -59,6 +64,9 @@ def main():
         return 3
     device = torch.device("cuda")
     torch.manual_seed(42)
+    _configure_cuda_backend(device)
+    amp_dtype = (torch.bfloat16 if args.amp_dtype == "bfloat16"
+                 else torch.float16)
     torch.cuda.manual_seed_all(42)
     torch.backends.cudnn.benchmark = True  # matches BERTFinetuneTrainer
 
@@ -69,12 +77,14 @@ def main():
     model = CFGFusionModel(
         bert, d_model=128, mpnn_readout_dim=64, cnn_out=32,
         hidden_dim=64,
-        checkpoint_node_threshold=args.checkpoint_threshold).to(device).train()
+        checkpoint_node_threshold=args.checkpoint_threshold,
+        order_batch_area_budget=args.order_area_budget).to(device).train()
     if args.no_gradient_checkpointing:
         model.adaptive_gradient_checkpointing = False
         model.bert.bert.gradient_checkpointing_disable()
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
-    scaler = torch.amp.GradScaler("cuda")
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-4, fused=True)
+    scaler = torch.amp.GradScaler(
+        "cuda", enabled=amp_dtype == torch.float16)
     anchors = [make_graph(
         args.nodes, args.seq_len, args.vocab_size, device)
         for _ in range(args.pairs)]
@@ -89,7 +99,7 @@ def main():
     free_before, total_memory = torch.cuda.mem_get_info(device)
     optimizer.zero_grad(set_to_none=True)
     try:
-        with torch.amp.autocast("cuda"):
+        with torch.amp.autocast("cuda", dtype=amp_dtype):
             # Match the fused siamese path used by the optimised trainer: the
             # extreme pair is encoded by one total-node-bounded BERT launch.
             embeddings = model(
@@ -115,6 +125,9 @@ def main():
             "checkpoint_node_threshold": args.checkpoint_threshold,
             "peak_allocated_gib": gib(torch.cuda.max_memory_allocated(device)),
             "peak_reserved_gib": gib(torch.cuda.max_memory_reserved(device)),
+            "order_batch_area_budget": args.order_area_budget,
+            "amp_dtype": args.amp_dtype,
+            "fused_adam": True,
             "error": str(error),
         }, indent=2))
         return 2
@@ -132,6 +145,9 @@ def main():
         "checkpoint_node_threshold": args.checkpoint_threshold,
         "gradient_checkpointing": model.bert.bert.is_gradient_checkpointing,
         "loss": float(loss.detach()),
+        "order_batch_area_budget": args.order_area_budget,
+        "amp_dtype": args.amp_dtype,
+        "fused_adam": True,
         "total_memory_gib": gib(total_memory),
         "free_before_gib": gib(free_before),
         "free_after_gib": gib(free_after),

@@ -19,7 +19,7 @@
 
 ```bash
 uv sync                    # 安装依赖（勿用 pip）
-bash train.sh              # 一键全流程（幂等断点续跑；--force <stage> 强制单阶段）
+sbatch train.sh            # 集群一键全流程（幂等断点续跑；--force <stage> 强制单阶段）
                            # 数据→预训练→Task1(微调+全池评估)→Task2(训练+评估)→汇总
 uv run python pipeline.py  # 同上（train.sh 的内核，含日志落盘）
 uv run python normalize_instr.py [--force]  # 单步：angr 反汇编 → baseline/*.pkl；全量重提取用 --force
@@ -39,8 +39,7 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False uv run python tests/stress_gpu
 - `models/bert.py` — `build_bert_config`（`_attn_implementation="sdpa"`）+ `BERTForPretraining`（4 任务头，目录式 checkpoint）
 - `models/graph_dataset.py` — Task1/Task2 图数据快路径：预分配块 token 矩阵、稀疏邻接跨 PCIe；不改变 token/CFG 语义
 - `models/model.py` — `CFGFusionModel`：BERT [CLS] 块嵌入 → MPNN + OrderCNN → MLP；CFG 原生尺寸逐图头、禁止节点 padding/clipping；≤1536 总节点自适应关闭 BERT checkpoint，超出则开启
-- `models/trainer.py` — `BERTPretrainTrainer`（4 任务加权、每 5ep 存档）及 Task1 共用 loss/checkpoint 基类、`BucketBatchSampler`、`_resolve_device`
-- `models/finetune_trainer.py` — Task1 高吞吐执行：node-budget 内 anchor+target 合并 BERT、常驻 DataLoader workers；loss/有效 batch/逐图图头语义不变
+- `models/trainer.py` — `BERTPretrainTrainer`（4 任务加权、每 5ep 存档）及 Task1 高吞吐训练（node-budget 内 anchor+target 合并 BERT、常驻 workers）、`_resolve_device`
 - `models/retrieval.py` — Task1 验证/测试共用的全池真值构造、node-budget 批量编码与 MRR10/Rank1；best checkpoint 按 validation MRR10 选择
 - `models/checkpoint_utils.py` — 新训练前自动备份已有 best，并清除旧完成标记
 - `bert4_*.py` / `bert_caculate_similarity.py` — 训练与唯一全池评估入口（Config 类承载超参）
@@ -56,7 +55,9 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False uv run python tests/stress_gpu
 - 反序列化安全：`torch.load` 一律 `weights_only=True`；pkl 数据（mapping/函数列表/baseline）均为本地自产——**禁止加载外部 pkl/checkpoint**
 - 数据产物在 `outputs/`、`baseline/`（gitignore）；合成/冒烟测试产物勿提交
 - 旧训练/消融数字因伪节点 padding、同源划分泄漏和检索漏标而**全部作废**；不得再引用“5/8ep 持平”“15ep 过拟合”“10ep 优于 20ep”等旧结论，须等新流水线重验
-- 显存/速度：SDPA；CUDA AMP+GradScaler；`BucketBatchSampler`；node budget=900（只拆 forward/backward，保持逻辑 batch loss/step）；Task1/Task2 的 BERT 开 gradient checkpointing，预训练关闭；微调启用 cuDNN benchmark
+- 显存/速度：SDPA；CUDA AMP+GradScaler；`WorkloadBatchSampler`；node budget 只拆 forward/backward、保持逻辑 batch loss/step；Task1/Task2 的 BERT 自适应 gradient checkpointing，预训练关闭；微调启用 cuDNN benchmark
+- 集群约定：登录节点只做静态检查和轻量 CPU 测试；完整训练与 GPU/重型 stress/benchmark 一律用 `sbatch`。`train.sh` 申请 1 GPU + 32 CPU + 自动配给的 175G RAM，并每 15 秒记录 VRAM；三阶段极限测试用 `sbatch tests/stress_gpu_stages.sh`；所有 Slurm/pipeline/VRAM 日志统一写入 `logs/`
+- 监控约定：所有 Slurm 训练监控交给 `GPT-5.6 Luna`、reasoning effort `max` 的子代理，正常轮询间隔约 5 分钟；主代理不做短间隔轮询
 - CUDA allocator 固定为 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False`（`train.sh` 设置并由所有子进程继承）
 - RTX 4080 极限实测：Task1 1000+1000 节点、seq128、forward+backward+Adam，checkpoint 开启时 peak reserved 5.035 GiB；预训练 BIG 1024×128、无 checkpoint 时 6.988 GiB；Task1 全局关闭 checkpoint 不安全（512+512 已 7.527 GiB，1000+1000 超过 3.5 分钟未完成）
 - 高吞吐路径 RTX 4080 复测：4000-node 极限组（2 对 1000+1000）peak allocated 9.021 GiB / reserved 10.822 GiB；关闭 checkpoint 的阈值最坏形状 1000+536 peak 11.704/12.020 GiB；10×(32+32) 从逐图 14.37 提升至 59.24 pairs/s（4.12×），其中自适应 checkpoint 额外提升 16%
@@ -72,5 +73,5 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False uv run python tests/stress_gpu
 
 ## Notes
 
-- 2026-08-17 严格对齐修复完成；旧 `outputs/` 已清空。normalize 已验收 1000/1000 个真实 ELF 对应的 baseline（sidecar 误识别故障已修复）；当前没有有效 checkpoint/指标，下一次 `bash train.sh` 会跳过 normalize 并从 split 继续
+- 2026-08-17 严格对齐修复完成；旧 `outputs/` 已清空。normalize 已验收 1000/1000 个真实 ELF 对应的 baseline（sidecar 误识别故障已修复）；当前没有有效 checkpoint/指标，下一次 `sbatch train.sh` 会跳过 normalize 并从 split 继续
 - pipeline 以代码/数据/上游 checkpoint mtime + 完成标记判定新鲜度；任一依赖变化会自动使下游失效；Task1/Task2 评估结果统一写入 `outputs/results/task1-{o2,o3}.json` 与 `task2-{x64,arm64}.json`

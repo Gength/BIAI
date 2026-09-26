@@ -187,10 +187,14 @@ class CFGFusionModel(nn.Module):
         mpnn_readout_dim: MPNN graph embedding dim.
         cnn_out: OrderCNN embedding dim.
         hidden_dim: final graph embedding dim.
+        checkpoint_node_threshold: total BERT sequences below which activation
+            checkpointing is disabled.
+        order_batch_area_budget: maximum summed N² area per OrderCNN launch.
     """
 
     def __init__(self, bert, d_model=128, mpnn_readout_dim=64, cnn_out=32,
-                 hidden_dim=64, checkpoint_node_threshold=1536):
+                 hidden_dim=64, checkpoint_node_threshold=1536,
+                 order_batch_area_budget=1_000_000):
         super().__init__()
         self.bert = bert
         self.mpnn = MPNN(in_dim=d_model, hidden_dim=d_model, n_steps=5,
@@ -206,13 +210,13 @@ class CFGFusionModel(nn.Module):
         # batches automatically retain the conservative memory-saving path.
         self.checkpoint_node_threshold = checkpoint_node_threshold
         self.adaptive_gradient_checkpointing = True
-        # Bound simultaneous OrderCNN pixels.  Small same-size CFGs are fused
-        # aggressively; 1000-node stress graphs remain one-at-a-time.
-        self.order_batch_area_budget = 1_000_000
+        # Bound simultaneous OrderCNN pixels independently of BERT's linear
+        # node budget. H100 runs raise this to fuse same-size native CFG heads.
+        self.order_batch_area_budget = order_batch_area_budget
         # Gradient checkpointing for the BERT encoder: with variable-size
         # graphs, large CFGs (up to ~1000 blocks) encode ~1000 sequences per
-        # graph; without checkpointing the attention activations alone exceed
-        # 16GB. Checkpointing trades a little compute for a lot of memory.
+        # graph. Checkpointing remains a guard for unusually large fused
+        # batches even when the normal H100 path runs without recomputation.
         try:
             self.bert.bert.gradient_checkpointing_enable()
         except Exception:

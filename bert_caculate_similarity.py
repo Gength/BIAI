@@ -20,18 +20,19 @@ from models.graph_dataset import FunctionPairDataset
 from models.retrieval import (
     build_retrieval_sets, encode_keys, evaluate_retrieval, load_function_keys,
 )
-from models.trainer import _resolve_device
+from models.trainer import _configure_cuda_backend, _resolve_device
+from paths import OUTPUT_DIR
 
 
 def main():
     parser = argparse.ArgumentParser(description="Evaluate CFGFusionModel (MRR10/Rank1)")
     parser.add_argument("--pool", default=os.path.join(
-        "outputs", "task1-o2-test-function_pool.csv"),
+        OUTPUT_DIR, "task1-o2-test-function_pool.csv"),
         help="test pair pool CSV (e.g. task1-o2-test-function_pool.csv)")
     parser.add_argument("--checkpoint", default=os.path.join(
-        "outputs", "bert4-finetune-hf", "CFGFusion-best.pth"))
+        OUTPUT_DIR, "bert4-finetune-hf", "CFGFusion-best.pth"))
     parser.add_argument("--pretrained", default=os.path.join(
-        "outputs", "bert4-pretrain-hf", "bert-best"),
+        OUTPUT_DIR, "bert4-pretrain-hf", "bert-best"),
         help="pre-trained BERT checkpoint directory")
     parser.add_argument("--d_model", type=int, default=128,
                         help="BERT hidden size (must match the pre-trained model)")
@@ -43,20 +44,21 @@ def main():
                         help="use the raw pre-trained embeddings without the "
                              "fine-tuned checkpoint (ablation)")
     parser.add_argument("--candidate_pool", default=os.path.join(
-        "outputs", "task2-arm64-test-functions.pkl"),
+        OUTPUT_DIR, "task2-arm64-test-functions.pkl"),
         help="candidate function list (6-tuple keys)")
     parser.add_argument("--anchor_pool", default=os.path.join(
-        "outputs", "task2-x64-test-functions.pkl"),
+        OUTPUT_DIR, "task2-x64-test-functions.pkl"),
         help="anchor function list (6-tuple keys)")
     args = parser.parse_args()
     device = _resolve_device(args.device)
+    _configure_cuda_backend(device)
 
-    tokenizer = AsmTokenizer(vocab_file=os.path.join("outputs", "baseline-vocab.txt"))
+    tokenizer = AsmTokenizer(vocab_file=os.path.join(OUTPUT_DIR, "baseline-vocab.txt"))
     dataset = FunctionPairDataset(
         function_pool_path=args.pool,
-        dataset_path=os.path.join("outputs", "baseline-test.jsonl"),
+        dataset_path=os.path.join(OUTPUT_DIR, "baseline-test.jsonl"),
         function_idx_mapping_path=os.path.join(
-            "outputs", "test-function-idx-mapping.pkl"),
+            OUTPUT_DIR, "test-function-idx-mapping.pkl"),
         tokenizer=tokenizer,
         seq_len=128,
     )
@@ -65,7 +67,8 @@ def main():
     model = CFGFusionModel(bert, d_model=args.d_model,
                            mpnn_readout_dim=args.mpnn_readout_dim,
                            cnn_out=args.cnn_out,
-                           hidden_dim=args.hidden_dim).to(device)
+                           hidden_dim=args.hidden_dim,
+                           order_batch_area_budget=10_000_000).to(device)
     if not args.no_finetune:
         model.load_state_dict(torch.load(args.checkpoint, map_location=device,
                                          weights_only=True))

@@ -41,7 +41,7 @@ def build_retrieval_sets(anchor_keys, candidate_keys, opt_level=None):
     return retrieval, candidates
 
 
-def encode_keys(model, dataset, device, keys, node_budget=4000):
+def encode_keys(model, dataset, device, keys, node_budget=20_000):
     """Encode native-size CFGs in total-node-bounded BERT batches."""
     embeddings = []
     pending_ids, pending_adj = [], []
@@ -51,7 +51,12 @@ def encode_keys(model, dataset, device, keys, node_budget=4000):
         nonlocal pending_ids, pending_adj, pending_nodes
         if not pending_ids:
             return
-        with torch.inference_mode():
+        use_amp = device.type == "cuda"
+        amp_dtype = (torch.bfloat16
+                     if use_amp and torch.cuda.is_bf16_supported()
+                     else torch.float16)
+        with torch.inference_mode(), torch.amp.autocast(
+                device.type, enabled=use_amp, dtype=amp_dtype):
             batch = model(
                 [ids.to(device, non_blocking=True) for ids in pending_ids],
                 pending_adj,

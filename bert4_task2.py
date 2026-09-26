@@ -24,7 +24,11 @@ from models.bert import BERTForPretraining
 from models.checkpoint_utils import backup_existing, clear_completion_marker
 from models.model import CFGFusionModel
 from models.graph_dataset import Task2Dataset
-from models.trainer import _resolve_device
+from models.trainer import (
+    _build_adam, _configure_cuda_backend, _resolve_amp_dtype, _resolve_device,
+    make_progress,
+)
+from paths import OUTPUT_DIR
 
 
 class Config:
@@ -33,7 +37,8 @@ class Config:
     mpnn_readout_dim = 64
     cnn_out = 32
     graph_hidden_dim = 64
-    checkpoint_node_threshold = 1536
+    checkpoint_node_threshold = 6000
+    order_batch_area_budget = 10_000_000
     num_classes = 4  # O0, O1, O2, O3
 
     batch_size = 10   # paper: batch size 10
@@ -42,13 +47,15 @@ class Config:
     weight_decay = 0.0         # paper specifies Adam, with no weight decay
     betas = (0.9, 0.999)
     seed = 42
-    num_workers = 2            # 2 workers 并行 tokenize（4 个会爆 15GB RAM）；内存 ~7GB 安全
+    num_workers = 8            # 175GB host RAM / 32 CPU allocation
     prefetch_factor = 4
     device = "cuda"
     use_amp = True
-    node_budget = 4000      # four worst-case 1000-node CFGs per memory group
-    pretrained_path = os.path.join("outputs", "bert4-pretrain-hf", "bert-best")
-    checkpoint_save_path = os.path.join("outputs", "bert4-task2-hf")
+    amp_dtype = "bfloat16"
+    fused_adam = True
+    node_budget = 10_000    # full worst-case logical batch: 10*1000 nodes
+    pretrained_path = os.path.join(OUTPUT_DIR, "bert4-pretrain-hf", "bert-best")
+    checkpoint_save_path = os.path.join(OUTPUT_DIR, "bert4-task2-hf")
 
 
 def collate(batch):
@@ -98,16 +105,20 @@ def _pack_by_node_budget(ids, adj, labels, budget):
 
 
 def run_epoch(model, classifier, loader, device, train, config, optim=None,
-              scaler=None):
+              scaler=None, epoch=None, phase=None):
     if train:
         model.train()
         classifier.train()
     else:
         model.eval()
         classifier.eval()
+    phase = phase or ("train" if train else "valid")
+    desc = (f"Epoch {epoch + 1}/{config.epochs} [{phase}]"
+            if epoch is not None else f"[{phase}]")
     total_loss, correct, total = 0.0, 0, 0
     use_amp = bool(config.use_amp and device.type == "cuda")
-    for ids, adj, labels in loader:
+    amp_dtype = _resolve_amp_dtype(config, device)
+    for ids, adj, labels in make_progress(loader, desc):
         ids = [t.to(device, non_blocking=True) for t in ids]
         labels = labels.to(device, non_blocking=True)
         groups = _pack_by_node_budget(
@@ -120,7 +131,9 @@ def run_epoch(model, classifier, loader, device, train, config, optim=None,
         for ids_g, adj_g, labels_g in groups:
             labels_g = torch.stack(labels_g).to(device)
             with torch.set_grad_enabled(train):
-                with torch.amp.autocast(device.type, enabled=use_amp):
+                with torch.amp.autocast(
+                        device.type, enabled=use_amp,
+                        dtype=amp_dtype):
                     emb = model(ids_g, adj_g)
                     logits = classifier(emb)
                     loss = nn.functional.cross_entropy(logits, labels_g)
@@ -151,20 +164,22 @@ def main():
     args = parser.parse_args()
     config = Config()
     device = _resolve_device(args.device)
+    _configure_cuda_backend(device)
+    config.amp_dtype = _resolve_amp_dtype(config, device)
     random.seed(config.seed)
     np.random.seed(config.seed)
     torch.manual_seed(config.seed)
 
-    tokenizer = AsmTokenizer(vocab_file=os.path.join("outputs", "baseline-vocab.txt"))
+    tokenizer = AsmTokenizer(vocab_file=os.path.join(OUTPUT_DIR, "baseline-vocab.txt"))
     print(f"Vocab size: {len(tokenizer.vocab)}")
 
     def make_dataset(split):
         return Task2Dataset(
             function_list_path=os.path.join(
-                "outputs", f"task2-{args.platform}-{split}-functions.pkl"),
-            dataset_path=os.path.join("outputs", f"baseline-{split}.jsonl"),
+                OUTPUT_DIR, f"task2-{args.platform}-{split}-functions.pkl"),
+            dataset_path=os.path.join(OUTPUT_DIR, f"baseline-{split}.jsonl"),
             function_idx_mapping_path=os.path.join(
-                "outputs", f"{split}-function-idx-mapping.pkl"),
+                OUTPUT_DIR, f"{split}-function-idx-mapping.pkl"),
             tokenizer=tokenizer, seq_len=config.seq_len,
         )
 
@@ -181,7 +196,9 @@ def main():
                                cnn_out=config.cnn_out,
                                hidden_dim=config.graph_hidden_dim,
                                checkpoint_node_threshold=(
-                                   config.checkpoint_node_threshold)).to(device)
+                                   config.checkpoint_node_threshold),
+                               order_batch_area_budget=(
+                                   config.order_batch_area_budget)).to(device)
         classifier = nn.Linear(config.graph_hidden_dim, config.num_classes).to(device)
         model.load_state_dict(checkpoint["model"])
         classifier.load_state_dict(checkpoint["classifier"])
@@ -190,7 +207,8 @@ def main():
                                     shuffle=False, seed=config.seed,
                                     shapes=test_ds.graph_shapes()),
                                 **_loader_kwargs(config, device))
-        loss, acc = run_epoch(model, classifier, test_loader, device, False, config)
+        loss, acc = run_epoch(model, classifier, test_loader, device, False,
+                              config, phase="test")
         print(f"Task2-{args.platform} test: loss {loss:.4f} accuracy {acc:.4f}")
         return
 
@@ -204,7 +222,9 @@ def main():
                            cnn_out=config.cnn_out,
                            hidden_dim=config.graph_hidden_dim,
                            checkpoint_node_threshold=(
-                               config.checkpoint_node_threshold)).to(device)
+                               config.checkpoint_node_threshold),
+                           order_batch_area_budget=(
+                               config.order_batch_area_budget)).to(device)
     classifier = nn.Linear(config.graph_hidden_dim, config.num_classes).to(device)
     print(f"Params: {sum(p.numel() for p in model.parameters()) + sum(p.numel() for p in classifier.parameters()):,}")
 
@@ -216,10 +236,11 @@ def main():
         f"train-done-{args.platform}.json"))
 
     params = list(model.parameters()) + list(classifier.parameters())
-    optim = torch.optim.Adam(params, lr=config.lr, betas=config.betas,
-                              weight_decay=config.weight_decay)
-    scaler = (torch.amp.GradScaler("cuda")
-              if config.use_amp and device.type == "cuda" else None)
+    optim = _build_adam(params, config, device)
+    use_amp = bool(config.use_amp and device.type == "cuda")
+    scaler = (torch.amp.GradScaler(
+        "cuda", enabled=use_amp and config.amp_dtype == torch.float16)
+        if use_amp else None)
 
     train_loader = DataLoader(train_ds, batch_sampler=WorkloadBatchSampler(
                                   train_ds.graph_sizes(), config.batch_size,
@@ -237,9 +258,9 @@ def main():
     for epoch in range(config.epochs):
         train_loader.batch_sampler.set_epoch(epoch)
         tr_loss, tr_acc = run_epoch(model, classifier, train_loader, device,
-                                    True, config, optim, scaler)
+                                    True, config, optim, scaler, epoch=epoch)
         va_loss, va_acc = run_epoch(model, classifier, val_loader, device,
-                                    False, config)
+                                    False, config, epoch=epoch)
         print(f"Epoch {epoch + 1}/{config.epochs} [{args.platform}] "
               f"train loss {tr_loss:.4f} acc {tr_acc:.4f} | "
               f"val loss {va_loss:.4f} acc {va_acc:.4f}")

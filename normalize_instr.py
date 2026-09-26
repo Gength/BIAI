@@ -78,6 +78,7 @@ def normalize_instruction_assembly_code(instruction, arch_bits, Unknown=None):
     return normalized
 
 import angr
+from paths import BASELINE_DIR, RAW_DATASET_DIR
 
 
 def _is_elf_file(path):
@@ -295,10 +296,9 @@ if __name__ == "__main__":
         "unknown_reg": set(),
         "unknown_operand": set()
     }
-    data_dir = '.'
-    binary_folder = os.path.join(data_dir, "data", "Dataset-1")
+    binary_folder = RAW_DATASET_DIR
 
-    save_root = "baseline"
+    save_root = BASELINE_DIR
     os.makedirs(save_root, exist_ok=True)
     architecture = ['x64', 'arm64']  # paper Task 1: x86-64 <-> ARM
     compiler = ['gcc']
@@ -346,7 +346,7 @@ if __name__ == "__main__":
               f"{len(selected_paths)} binaries remain.")
 
     # num_processes = min(multiprocessing.cpu_count(), len(tasks))
-    num_processes = 6  # keep memory usage bounded (15GB host)
+    num_processes = 32  # keep memory usage bounded (175GB host, 32 CPU per GPU)
     unknown_list = []
     if tasks:
         with multiprocessing.Pool(processes=num_processes) as pool:

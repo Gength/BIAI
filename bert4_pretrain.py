@@ -13,16 +13,17 @@ from models.bert import build_bert_config, BERTForPretraining
 from models.dataset import FunctionDataset, opt_arch_combinations
 from models.checkpoint_utils import backup_existing, clear_completion_marker
 from models.trainer import BERTPretrainTrainer
+from paths import OUTPUT_DIR
 
 
 class Config:
     # --- data ---
-    outputs_dir = "outputs"
-    vocab_file = os.path.join("outputs", "baseline-vocab.txt")
-    train_jsonl = os.path.join("outputs", "baseline-train.jsonl")
-    train_mapping = os.path.join("outputs", "train-function-idx-mapping.pkl")
-    val_jsonl = os.path.join("outputs", "baseline-val.jsonl")
-    val_mapping = os.path.join("outputs", "val-function-idx-mapping.pkl")
+    outputs_dir = OUTPUT_DIR
+    vocab_file = os.path.join(OUTPUT_DIR, "baseline-vocab.txt")
+    train_jsonl = os.path.join(OUTPUT_DIR, "baseline-train.jsonl")
+    train_mapping = os.path.join(OUTPUT_DIR, "train-function-idx-mapping.pkl")
+    val_jsonl = os.path.join(OUTPUT_DIR, "baseline-val.jsonl")
+    val_mapping = os.path.join(OUTPUT_DIR, "val-function-idx-mapping.pkl")
 
     # --- model (paper config) ---
     seq_len = 128
@@ -42,7 +43,8 @@ class Config:
     train_sample_ratio = 1.0   # paper does not describe subsampling
     val_sample_ratio = 1.0
     max_samples = 16           # per-function block samples per task
-    num_workers = 0
+    num_workers = 8            # overlap Python tokenization with the H100
+    prefetch_factor = 4
     resume = False             # full re-run with the 10-epoch schedule
 
     # --- tasks ---
@@ -55,10 +57,12 @@ class Config:
     # --- misc ---
     device = "cuda"          # falls back to CPU automatically
     use_amp = True
+    amp_dtype = "bfloat16"    # native H100 Tensor Core path; no loss scaling
+    fused_adam = True
     use_wandb = False
     wandb_project = "biai"
     wandb_run = "bert4-pretrain-hf"
-    checkpoint_save_path = os.path.join("outputs", "bert4-pretrain-hf")
+    checkpoint_save_path = os.path.join(OUTPUT_DIR, "bert4-pretrain-hf")
 
 
 if __name__ == "__main__":

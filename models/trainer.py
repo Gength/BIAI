@@ -8,11 +8,14 @@ import math
 import os
 import random
 import json
+import sys
+import time
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
+from tqdm import tqdm
 from transformers.optimization import get_linear_schedule_with_warmup
 
 from models.collatefn import (
@@ -20,6 +23,7 @@ from models.collatefn import (
     CombinedCollateFn, sparse_pair_collate_fn,
 )
 from models.dataset import TaskDataset
+from models.batch_sampler import WorkloadBatchSampler
 from models.retrieval import evaluate_retrieval, load_function_keys
 
 
@@ -35,45 +39,68 @@ def _resolve_device(device):
     return dev
 
 
-class BucketBatchSampler:
-    """Group samples by graph size for stable native-graph memory usage.
+def _configure_cuda_backend(device):
+    """Enable H100-friendly math paths without changing tensor shapes."""
+    if device.type != "cuda":
+        return
+    torch.set_float32_matmul_precision("high")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
 
-    Samples are bucketed by log-size; each batch is drawn from one bucket.
+
+def _resolve_amp_dtype(config, device):
+    """Resolve the requested AMP dtype, falling back on older CUDA GPUs."""
+    value = getattr(config, "amp_dtype", "float16")
+    if isinstance(value, torch.dtype):
+        dtype = value
+    else:
+        name = str(value).lower().replace("torch.", "")
+        aliases = {
+            "float16": torch.float16,
+            "fp16": torch.float16,
+            "bfloat16": torch.bfloat16,
+            "bf16": torch.bfloat16,
+        }
+        if name not in aliases:
+            raise ValueError(f"unsupported amp_dtype: {value!r}")
+        dtype = aliases[name]
+    if (device.type == "cuda" and dtype == torch.bfloat16
+            and not torch.cuda.is_bf16_supported()):
+        print("[trainer] BF16 unavailable; falling back to FP16")
+        return torch.float16
+    return dtype
+
+
+def _build_adam(parameters, config, device):
+    """Construct paper-aligned Adam with the fused CUDA kernel when enabled."""
+    kwargs = {
+        "lr": config.lr,
+        "betas": config.betas,
+        "weight_decay": config.weight_decay,
+    }
+    if device.type == "cuda" and getattr(config, "fused_adam", False):
+        kwargs["fused"] = True
+    return torch.optim.Adam(parameters, **kwargs)
+
+
+def make_progress(iterable, desc, total=None):
+    """tqdm progress bar that also renders inside Slurm log files.
+
+    tqdm auto-disables itself when stderr is not a TTY, but all pipeline
+    training is redirected to a log, so force it on.  Non-TTY output is
+    throttled to one line per minute to keep the log readable.
     """
-
-    def __init__(self, sizes, batch_size, shuffle=True, num_buckets=8, seed=42):
-        import math
-        self.batch_size = batch_size
-        self.shuffle = shuffle
-        self.rng = random.Random(seed)
-        # Bucket id = floor(log2(max(1, size))), capped at num_buckets-1
-        max_log = max(1, int(math.log2(max(1, max(sizes)))))
-        buckets = {}
-        for i, s in enumerate(sizes):
-            bid = min(int(math.log2(max(1, s))), num_buckets - 1)
-            buckets.setdefault(bid, []).append(i)
-        self.buckets = [buckets.get(b, []) for b in range(num_buckets)]
-        self._len = sum(
-            max(1, len(b) // batch_size + (1 if len(b) % batch_size else 0))
-            for b in self.buckets if b
-        )
-
-    def __iter__(self):
-        batches = []
-        for bucket in self.buckets:
-            if not bucket:
-                continue
-            order = list(bucket)
-            if self.shuffle:
-                self.rng.shuffle(order)
-            for i in range(0, len(order), self.batch_size):
-                batches.append(order[i:i + self.batch_size])
-        if self.shuffle:
-            self.rng.shuffle(batches)
-        return iter(batches)
-
-    def __len__(self):
-        return self._len
+    tty = getattr(sys.stderr, "isatty", lambda: False)()
+    return tqdm(
+        iterable,
+        desc=desc,
+        total=total,
+        disable=False,
+        dynamic_ncols=tty,
+        mininterval=0.1 if tty else 60.0,
+        unit="batch",
+    )
 
 
 class BERTPretrainTrainer:
@@ -82,19 +109,18 @@ class BERTPretrainTrainer:
     def __init__(self, model, tokenizer, config):
         self.config = config
         self.device = _resolve_device(config.device)
+        _configure_cuda_backend(self.device)
         self.model = model.to(self.device)
         self.tokenizer = tokenizer
 
-        self.optim = torch.optim.Adam(
-            self.model.parameters(),
-            lr=config.lr,
-            betas=config.betas,
-            weight_decay=config.weight_decay,
-        )
+        self.optim = _build_adam(self.model.parameters(), config, self.device)
         self.scheduler = None  # created in train() once the dataset size is known
 
         self.use_amp = getattr(config, "use_amp", True) and self.device.type == "cuda"
-        self.scaler = torch.amp.GradScaler("cuda") if self.use_amp else None
+        self.amp_dtype = _resolve_amp_dtype(config, self.device)
+        self.scaler = (torch.amp.GradScaler(
+            "cuda", enabled=self.use_amp and self.amp_dtype == torch.float16)
+            if self.use_amp else None)
         self.loss_weights = getattr(config, "loss_weights", None) or {
             "mlm": 1.0, "anp": 1.0, "big": 1.0, "gc": 1.0,
         }
@@ -208,9 +234,11 @@ class BERTPretrainTrainer:
             self.model.eval()
         loaders = self._make_loader(dataset, train)
         total_loss, total_batches = 0.0, 0
-        desc = "Train" if train else "Valid"
+        phase = "train" if train else "valid"
         for loader in loaders:
-            for batch in loader:
+            desc = (f"Epoch {epoch + 1}/{self.config.epochs} "
+                    f"[{loader.dataset.task_type}] {phase}")
+            for batch in make_progress(loader, desc):
                 if batch["input_ids"].size(0) == 0:
                     continue
                 loss = self._train_step(batch) if train else self._eval_step(batch)
@@ -230,22 +258,32 @@ class BERTPretrainTrainer:
         task_datasets = [TaskDataset(dataset, t) for t in self.enabled_tasks]
         loaders = []
         for td in task_datasets:
+            workers = getattr(self.config, "num_workers", 0)
+            loader_kwargs = {
+                "num_workers": workers,
+                "pin_memory": self.device.type == "cuda",
+            }
+            if workers > 0:
+                loader_kwargs["prefetch_factor"] = getattr(
+                    self.config, "prefetch_factor", 2)
             loaders.append(DataLoader(
                 td,
                 batch_size=self.config.batch_size,
                 shuffle=train,
-                num_workers=getattr(self.config, "num_workers", 0),
                 collate_fn=self.combined_collate,
                 drop_last=False,
+                **loader_kwargs,
             ))
         return loaders
 
     def _task_step(self, task_name, batch, train):
         """One forward/backward for a single task batch."""
-        input_ids = batch["input_ids"].to(self.device)
-        token_type_ids = batch["token_type_ids"].to(self.device)
-        attention_mask = batch["attention_mask"].to(self.device)
-        labels = batch["labels"].to(self.device)
+        input_ids = batch["input_ids"].to(self.device, non_blocking=True)
+        token_type_ids = batch["token_type_ids"].to(
+            self.device, non_blocking=True)
+        attention_mask = batch["attention_mask"].to(
+            self.device, non_blocking=True)
+        labels = batch["labels"].to(self.device, non_blocking=True)
 
         kwargs = {
             "input_ids": input_ids,
@@ -261,22 +299,26 @@ class BERTPretrainTrainer:
         elif task_name == "gc":
             kwargs["gc_labels"] = labels
 
-        if self.use_amp and train:
-            with torch.amp.autocast("cuda"):
+        if train:
+            with torch.amp.autocast(
+                    self.device.type, enabled=self.use_amp,
+                    dtype=self.amp_dtype):
                 out = self.model(**kwargs)
             loss = out["losses"][task_name] * self.loss_weights[task_name]
-            self.optim.zero_grad()
-            self.scaler.scale(loss).backward()
-            self.scaler.step(self.optim)
-            self.scaler.update()
-        else:
-            with torch.set_grad_enabled(train):
-                out = self.model(**kwargs)
-            loss = out["losses"][task_name] * self.loss_weights[task_name]
-            if train:
-                self.optim.zero_grad()
+            self.optim.zero_grad(set_to_none=True)
+            if self.use_amp:
+                self.scaler.scale(loss).backward()
+                self.scaler.step(self.optim)
+                self.scaler.update()
+            else:
                 loss.backward()
                 self.optim.step()
+        else:
+            with torch.amp.autocast(
+                    self.device.type, enabled=self.use_amp,
+                    dtype=self.amp_dtype):
+                out = self.model(**kwargs)
+            loss = out["losses"][task_name] * self.loss_weights[task_name]
         return loss.item()
 
     def _train_step(self, batch):
@@ -293,22 +335,19 @@ class BERTFinetuneTrainer:
     def __init__(self, model, config):
         self.config = config
         self.device = _resolve_device(config.device)
+        _configure_cuda_backend(self.device)
         self.model = model.to(self.device)
         self.criterion = nn.CosineEmbeddingLoss(margin=getattr(config, "margin", 0.0))
 
-        self.optim = torch.optim.Adam(
-            self.model.parameters(),
-            lr=config.lr,
-            betas=config.betas,
-            weight_decay=config.weight_decay,
-        )
+        self.optim = _build_adam(self.model.parameters(), config, self.device)
         self.use_amp = getattr(config, "use_amp", True) and self.device.type == "cuda"
-        self.scaler = torch.amp.GradScaler("cuda") if self.use_amp else None
-        # Gradient accumulation: effective batch = batch_size * grad_accum
-        # (keeps the paper's batch=10 while fitting in GPU memory).
+        self.amp_dtype = _resolve_amp_dtype(config, self.device)
+        self.scaler = (torch.amp.GradScaler(
+            "cuda", enabled=self.use_amp and self.amp_dtype == torch.float16)
+            if self.use_amp else None)
+        # Gradient accumulation remains available for ablations; production
+        # H100 runs execute the paper's logical batch directly.
         self.grad_accum = getattr(config, "grad_accum", 1)
-        # Let cuDNN cache algorithms for the native graph sizes it encounters.
-        torch.backends.cudnn.benchmark = True
         self.best_score = (-1.0, -1.0)
         anchor_pool = getattr(config, "val_anchor_pool", None)
         candidate_pool = getattr(config, "val_candidate_pool", None)
@@ -322,6 +361,7 @@ class BERTFinetuneTrainer:
             and self.val_candidate_keys is not None
             else "pair_accuracy"
         )
+        self._loader_cache = {}
         os.makedirs(config.checkpoint_save_path, exist_ok=True)
 
     def _step_optimizer(self, gradient_scale=1.0):
@@ -406,30 +446,52 @@ class BERTFinetuneTrainer:
             groups.append(tuple(current))
         return groups
 
-    def _run_epoch(self, dataset, epoch, train=True):
-        nw = getattr(self.config, "num_workers", 0)
-        loader_kwargs = {"num_workers": nw}
-        if nw > 0:
-            loader_kwargs["prefetch_factor"] = getattr(self.config, "prefetch_factor", 2)
-        if train and getattr(self.config, "use_bucketing", True) and hasattr(dataset, "graph_sizes"):
-            sizes = dataset.graph_sizes()
-            batch_sampler = BucketBatchSampler(sizes, self.config.batch_size,
-                                               shuffle=True, seed=self.config.seed + epoch)
+    def _loader(self, dataset, epoch, train):
+        """Build once so worker processes and their dataset caches persist."""
+        key = (id(dataset), train)
+        loader = self._loader_cache.get(key)
+        if loader is not None:
+            if hasattr(loader.batch_sampler, "set_epoch"):
+                loader.batch_sampler.set_epoch(epoch)
+            return loader
+
+        workers = getattr(self.config, "num_workers", 0)
+        kwargs = {
+            "num_workers": workers,
+            "collate_fn": sparse_pair_collate_fn,
+            "pin_memory": self.device.type == "cuda",
+        }
+        if workers > 0:
+            kwargs["prefetch_factor"] = getattr(
+                self.config, "prefetch_factor", 2)
+            kwargs["persistent_workers"] = True
+
+        if train and getattr(self.config, "use_bucketing", True) \
+                and hasattr(dataset, "graph_sizes"):
             loader = DataLoader(
                 dataset,
-                batch_sampler=batch_sampler,
-                collate_fn=sparse_pair_collate_fn,
-                **loader_kwargs,
+                batch_sampler=WorkloadBatchSampler(
+                    dataset.graph_sizes(), self.config.batch_size,
+                    shuffle=True, seed=self.config.seed,
+                    shapes=(dataset.graph_shapes()
+                            if hasattr(dataset, "graph_shapes") else None)),
+                **kwargs,
             )
         else:
             loader = DataLoader(
                 dataset,
                 batch_size=self.config.batch_size,
                 shuffle=train,
-                collate_fn=sparse_pair_collate_fn,
                 drop_last=False,
-                **loader_kwargs,
+                **kwargs,
             )
+        self._loader_cache[key] = loader
+        if hasattr(loader.batch_sampler, "set_epoch"):
+            loader.batch_sampler.set_epoch(epoch)
+        return loader
+
+    def _run_epoch(self, dataset, epoch, train=True):
+        loader = self._loader(dataset, epoch, train)
         total_loss, correct, total = 0.0, 0, 0
         accum = self.grad_accum if train else 1
         if train:
@@ -439,26 +501,30 @@ class BERTFinetuneTrainer:
             self.model.eval()
         n_backward = 0
         budget = getattr(self.config, "node_budget", 900)
-        for step, batch in enumerate(loader):
+
+        data_seconds = compute_seconds = 0.0
+        window_data = window_compute = 0.0
+        window_pairs = window_nodes = window_groups = window_batches = 0
+        timing_interval = getattr(self.config, "timing_interval", 500)
+        step = 0
+        phase = "train" if train else "valid"
+        for batch in make_progress(
+                loader, f"Epoch {epoch + 1}/{self.config.epochs} {phase}"):
+            wait_started = time.perf_counter()
+            waited = time.perf_counter() - wait_started
+            data_seconds += waited
+            window_data += waited
+            compute_started = time.perf_counter()
             a_ids, a_adj, t_ids, t_adj, labels = batch
             if len(labels) == 0:
                 continue
-            # Variable-size graphs: lists of per-graph tensors (ids) + sparse
-            # COO adjacencies; the model handles native sizes directly.
-            a_ids = [ids.to(self.device) for ids in a_ids]
-            t_ids = [ids.to(self.device) for ids in t_ids]
-            labels = labels.to(self.device)
-
-            # Node-budget packing: large graphs (hundreds of nodes) blow up
-            # memory when several are batched together, so a batch is split
-            # into groups whose combined node count stays under `budget`
-            # (small graphs stay batched; a single oversized graph forms its
-            # own group). Each group is forward + backward'd immediately so
-            # its activations are freed before the next group — otherwise
-            # several large graphs would be alive at once (the backward of
-            # the joint loss keeps every group's activations).
-            groups = self._pack_by_budget(a_ids, a_adj, t_ids, t_adj, labels,
-                                          budget)
+            batch_nodes = sum(ids.shape[0] for ids in a_ids) + sum(
+                ids.shape[0] for ids in t_ids)
+            a_ids = [ids.to(self.device, non_blocking=True) for ids in a_ids]
+            t_ids = [ids.to(self.device, non_blocking=True) for ids in t_ids]
+            labels = labels.to(self.device, non_blocking=True)
+            groups = self._pack_by_budget(
+                a_ids, a_adj, t_ids, t_adj, labels, budget)
             n_total = labels.size(0)
             batch_loss = 0.0
             batch_cosines = []
@@ -467,9 +533,14 @@ class BERTFinetuneTrainer:
                 n_g = lab_g.size(0)
                 with torch.set_grad_enabled(train):
                     with torch.amp.autocast(
-                            self.device.type, enabled=self.use_amp):
-                        a_emb_g = self.model(a_g, a_adj_g)
-                        t_emb_g = self.model(t_g, t_adj_g)
+                            self.device.type, enabled=self.use_amp,
+                            dtype=self.amp_dtype):
+                        # One BERT launch covers both siamese sides while the
+                        # loss and optimizer still see the paper's batch.
+                        embeddings = self.model(
+                            a_g + t_g, a_adj_g + t_adj_g)
+                        a_emb_g = embeddings[:n_g]
+                        t_emb_g = embeddings[n_g:]
                         raw_loss = self.criterion(
                             a_emb_g, t_emb_g, lab_g.float())
                         backward_loss = raw_loss * (n_g / n_total) / accum
@@ -486,15 +557,54 @@ class BERTFinetuneTrainer:
                 self._step_optimizer()
             total_loss += batch_loss * n_total
             with torch.no_grad():
-                cos = torch.cat(batch_cosines, dim=0)
-                pred = torch.where(cos > 0, torch.tensor(1.0, device=cos.device),
-                                   torch.tensor(-1.0, device=cos.device))
-                correct += (pred == labels).sum().item()
+                cosine = torch.cat(batch_cosines, dim=0)
+                prediction = torch.where(cosine > 0, 1.0, -1.0)
+                correct += (prediction == labels).sum().item()
                 total += labels.size(0)
-        # Flush the gradient-accumulation tail (last partial group of micro-batches).
+
+            computed = time.perf_counter() - compute_started
+            compute_seconds += computed
+            window_compute += computed
+            window_pairs += n_total
+            window_nodes += batch_nodes
+            window_groups += len(groups)
+            window_batches += 1
+            step += 1
+            if timing_interval and step % timing_interval == 0:
+                self._print_timing(
+                    epoch, train, step, window_data, window_compute,
+                    window_pairs, window_nodes, window_groups, window_batches)
+                window_data = window_compute = 0.0
+                window_pairs = window_nodes = window_groups = window_batches = 0
+
         tail = n_backward % accum
         if train and tail:
-            # Each tail loss was divided by `accum`; restore the mean over the
-            # actual number of micro-batches before stepping.
             self._step_optimizer(gradient_scale=accum / tail)
+        if window_pairs:
+            self._print_timing(
+                epoch, train, step, window_data, window_compute,
+                window_pairs, window_nodes, window_groups, window_batches)
+        elapsed = data_seconds + compute_seconds
+        if elapsed:
+            print(
+                f"[throughput] {'train' if train else 'valid'} epoch={epoch + 1} "
+                f"loader_wait={100.0 * data_seconds / elapsed:.1f}% "
+                f"pairs/s={total / elapsed:.2f}",
+                flush=True,
+            )
         return total_loss / max(total, 1), correct / max(total, 1)
+
+    @staticmethod
+    def _print_timing(epoch, train, step, data_seconds, compute_seconds,
+                      pairs, nodes, groups, batches):
+        elapsed = data_seconds + compute_seconds
+        if not elapsed:
+            return
+        phase = "train" if train else "valid"
+        print(
+            f"[throughput] {phase} epoch={epoch + 1} step={step} "
+            f"loader_wait={100.0 * data_seconds / elapsed:.1f}% "
+            f"pairs/s={pairs / elapsed:.2f} nodes/s={nodes / elapsed:.0f} "
+            f"groups/batch={groups / max(batches, 1):.2f}",
+            flush=True,
+        )
