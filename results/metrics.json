@@ -1,0 +1,217 @@
+{
+  "paper": "https://cdn.aaai.org/ojs/5466/5466-13-8691-1-10-20200511.pdf",
+  "units": "MRR, accuracy and recall are fractions. Sample counts refer to function instances. Losses are unscaled.",
+  "task1": {
+    "O2": {
+      "job": 1733438,
+      "best_epoch": 7,
+      "val_mrr10": 0.8199,
+      "test": {
+        "mrr10": 0.8386,
+        "rank1": 0.8254
+      },
+      "paper": {
+        "mrr10": 0.7922,
+        "rank1": 0.7421
+      },
+      "queries": 4158,
+      "candidates": 8939,
+      "true_targets_per_query": {
+        "4": 3717,
+        "1": 100,
+        "3": 262,
+        "2": 79
+      }
+    },
+    "O3": {
+      "job": 1733438,
+      "best_epoch": 8,
+      "val_mrr10": 0.7524,
+      "test": {
+        "mrr10": 0.7516,
+        "rank1": 0.7046
+      },
+      "paper": {
+        "mrr10": 0.6855,
+        "rank1": 0.6114
+      },
+      "queries": 4170,
+      "candidates": 8973,
+      "true_targets_per_query": {
+        "4": 3709,
+        "1": 112,
+        "3": 259,
+        "2": 90
+      }
+    }
+  },
+  "task2": {
+    "v1": {
+      "job": 1733439,
+      "bert_job": 1733437,
+      "vocab_size": 963,
+      "bert_best_epoch": 10,
+      "bert_best_val_loss": 1.2443,
+      "x64": {
+        "train_n": 169649,
+        "val_n": 20905,
+        "best_epoch": 12,
+        "val_accuracy": 0.7374,
+        "test_accuracy": 0.7375,
+        "test_n": 22714,
+        "conflicting_rows": 8460,
+        "ceiling_correct": 18477
+      },
+      "arm64": {
+        "train_n": 290408,
+        "val_n": 38108,
+        "best_epoch": 3,
+        "val_accuracy": 0.4966,
+        "test_accuracy": 0.5155,
+        "test_n": 36950,
+        "conflicting_rows": 24192,
+        "ceiling_correct": 20559
+      }
+    },
+    "v2": {
+      "job": 1792423,
+      "bert_job": 1772507,
+      "vocab_size": 1717,
+      "bert_best_epoch": 10,
+      "bert_best_val_loss": 1.0835,
+      "x64": {
+        "train_n": 169649,
+        "val_n": 20905,
+        "best_epoch": 1,
+        "val_accuracy": 0.7379,
+        "test_accuracy": 0.7446,
+        "test_n": 22714,
+        "conflicting_rows": 8312,
+        "ceiling_correct": 18551
+      },
+      "arm64": {
+        "train_n": 158421,
+        "val_n": 20498,
+        "best_epoch": 13,
+        "val_accuracy": 0.7129,
+        "test_accuracy": 0.7226,
+        "test_n": 20781,
+        "conflicting_rows": 7827,
+        "ceiling_correct": 16562
+      }
+    },
+    "v3": {
+      "job": 1800508,
+      "bert_job": 1800508,
+      "vocab_size": 1706,
+      "bert_best_epoch": 10,
+      "bert_best_val_loss": 1.0981,
+      "x64": {
+        "train_n": 170603,
+        "val_n": 21338,
+        "best_epoch": 6,
+        "val_accuracy": 0.7392914050051551,
+        "test_accuracy": 0.7335771557181038,
+        "tied_epochs": [
+          6
+        ],
+        "test_n": 21327,
+        "conflicting_rows": 8489,
+        "ceiling_correct": 16747,
+        "test_correct": 15645,
+        "test_loss": 0.4584622726165584,
+        "test_recall": {
+          "O0": 0.9444444444444444,
+          "O1": 0.9751787132644957,
+          "O2": 0.4657396211205159,
+          "O3": 0.4901217321891838
+        },
+        "test_matrix_true_by_pred_O0_to_O3": [
+          [
+            5967,
+            247,
+            24,
+            80
+          ],
+          [
+            11,
+            4911,
+            33,
+            81
+          ],
+          [
+            8,
+            374,
+            2311,
+            2269
+          ],
+          [
+            8,
+            382,
+            2165,
+            2456
+          ]
+        ]
+      },
+      "arm64": {
+        "train_n": 149649,
+        "val_n": 18704,
+        "best_epoch": 6,
+        "val_accuracy": 0.7518712574850299,
+        "test_accuracy": 0.7497728123162453,
+        "tied_epochs": [
+          6,
+          8,
+          15
+        ],
+        "test_n": 18707,
+        "conflicting_rows": 6919,
+        "ceiling_correct": 15150,
+        "test_correct": 14026,
+        "test_loss": 0.5090511691726358,
+        "test_recall": {
+          "O0": 0.9966561396990525,
+          "O1": 0.9518692634877994,
+          "O2": 0.37329700272479566,
+          "O3": 0.6209297103076578
+        },
+        "test_matrix_true_by_pred_O0_to_O3": [
+          [
+            5365,
+            17,
+            0,
+            1
+          ],
+          [
+            119,
+            4252,
+            64,
+            32
+          ],
+          [
+            112,
+            129,
+            1644,
+            2519
+          ],
+          [
+            114,
+            120,
+            1454,
+            2765
+          ]
+        ]
+      }
+    }
+  },
+  "task2_paper": {
+    "x86-64": {
+      "test_n": 3492,
+      "test_accuracy": 0.8614
+    },
+    "ARM": {
+      "test_n": 4933,
+      "test_accuracy": 0.8841
+    }
+  }
+}
