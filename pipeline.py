@@ -13,6 +13,7 @@ source changes, use ``--resume`` to trust the completed-stage markers from
 that run and continue at the first incomplete stage.
 
 Usage:
+    sbatch train.sh                           # job-local storage and compressed archives
     uv run python pipeline.py                 # run everything (resumable)
     uv run python pipeline.py --resume        # continue an interrupted run
     uv run python pipeline.py --force pretrain  # force one stage
@@ -91,8 +92,8 @@ def stage_complete(name):
     training marker means that a timeout/kill interrupted that stage, even if
     a best-so-far weight file exists.
     """
-    baseline_files = glob.glob(os.path.join(BASELINE_DIR, "*.pkl"))
     if name == "normalize":
+        baseline_files = glob.glob(os.path.join(BASELINE_DIR, "*.pkl"))
         return (len(baseline_files) >= 1000
                 and os.path.exists(os.path.join(BASELINE_DIR,
                                                 "normalize-done.json")))
@@ -164,10 +165,8 @@ def stage_ready(name):
     if baseline_files:
         split_dependencies.append(max(
             baseline_files, key=os.path.getmtime))
-    split_ready = (
-        _newer_than_all(split_marker, split_dependencies)
-        and os.path.exists(os.path.join(OUT, "binary-project-map.json"))
-    )
+    split_ready = (_newer_than_all(split_marker, split_dependencies)
+                   and stage_complete("split"))
     def model_sources(*names):
         return [os.path.join(ROOT, "models", name) for name in names]
 
@@ -228,7 +227,7 @@ def stage_ready(name):
     return checks[name]
 
 
-def run_stage(name, cmd, force=False, resume=False):
+def run_stage(name, cmd, force=False, resume=False, archives=None):
     if not force:
         if stage_ready(name):
             print(f"[pipeline] skip {name} (artifact up to date)")
@@ -236,6 +235,8 @@ def run_stage(name, cmd, force=False, resume=False):
         if resume and stage_complete(name):
             print(f"[pipeline] skip {name} (resume: completed marker)")
             return False
+    if archives and name in ("normalize", "split"):
+        archives.prepare_inputs()
     os.makedirs(LOG_DIR, exist_ok=True)
     print(f"[pipeline] === {name} ===", flush=True)
     t0 = time.time()
@@ -299,8 +300,10 @@ def run_eval(name, result_name, cmd, force=False, resume=False):
     return True
 
 
-def main():
+def main(archives=None):
     parser = argparse.ArgumentParser(description="One-command reproduction pipeline")
+    parser.add_argument("--until", choices=("split", "pretrain", "eval-o3"),
+                        help="stop after this stage and its archive for the next Slurm job")
     parser.add_argument("--force", default=None,
                         help="force a single stage to re-run (e.g. pretrain)")
     parser.add_argument(
@@ -310,6 +313,9 @@ def main():
               "the first stage that must run"),
     )
     args = parser.parse_args()
+
+    if archives:
+        archives.restore()
 
     if args.resume:
         print("[pipeline] recovery mode: trusting completed-stage markers",
@@ -361,11 +367,19 @@ def main():
             ran = run_eval(name, result_name, eval_command, force=force,
                            resume=recovery_open)
         elif cmd is not None:
-            ran = run_stage(name, cmd, force=force, resume=recovery_open)
+            ran = run_stage(name, cmd, force=force, resume=recovery_open,
+                            archives=archives)
         else:
             continue
         if ran:
+            if archives:
+                if not stage_complete(name):
+                    raise RuntimeError(f"Incomplete stage {name}, keeping prior archive")
+                archives.save(name)
             recovery_open = False
+        if args.until == name:
+            print(f"[pipeline] completed through {name}", flush=True)
+            return
 
     # Summary
     print("\n[pipeline] ================= SUMMARY =================")

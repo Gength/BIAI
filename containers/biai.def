@@ -1,0 +1,42 @@
+Bootstrap: docker
+# python:3.12.13-bookworm (linux/amd64), with the compiler and headers for Triton.
+From: python@sha256:59a32f2866470624edbdde0e3e504bbbf46222fed2d4c2392bef3894e1b6334d
+
+%files
+    {{UV_BIN}} /usr/local/bin/uv
+    pyproject.toml /opt/biai/pyproject.toml
+    uv.lock /opt/biai/uv.lock
+    .python-version /opt/biai/.python-version
+
+%post
+    set -eu
+    cd /opt/biai
+    uv --version
+    export UV_NO_CACHE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
+    export UV_CONCURRENT_DOWNLOADS=4 UV_CONCURRENT_INSTALLS=4
+    uv sync --locked --no-dev --no-install-project --python /usr/local/bin/python
+    uv sync --locked --no-dev --no-install-project --check --offline
+
+%environment
+    export PATH="/opt/biai/.venv/bin:/usr/local/bin:$PATH"
+    export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+    # pipeline.py calls uv run for each stage inside the read-only image.
+    export UV_PROJECT_ENVIRONMENT=/opt/biai/.venv
+    export UV_PYTHON_DOWNLOADS=never UV_NO_SYNC=1 UV_OFFLINE=1 UV_NO_CACHE=1
+    export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
+    export TRANSFORMERS_VERBOSITY=error
+
+%test
+    set -eu
+    /opt/biai/.venv/bin/python - <<'PY'
+import sys
+import angr, datasets, numpy, scipy, sklearn, torch, transformers, wandb
+from transformers import BertModel
+
+assert sys.version_info[:2] == (3, 12)
+assert torch.version.cuda, "The image requires a CUDA build of PyTorch"
+print(sys.version, torch.__version__, torch.version.cuda, transformers.__version__, angr.__version__)
+PY
+
+%runscript
+    exec /opt/biai/.venv/bin/python "$@"

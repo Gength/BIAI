@@ -67,6 +67,8 @@ class Config:
 
 if __name__ == "__main__":
     config = Config()
+    # Seed weight initialization as well as the per-epoch sampler in the trainer.
+    torch.manual_seed(config.seed)
 
     tokenizer = AsmTokenizer(vocab_file=config.vocab_file)
     print(f"Vocab size: {len(tokenizer.vocab)}")

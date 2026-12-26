@@ -2,8 +2,9 @@
 
 The repository directory is kept for source code only. Dataset artifacts,
 training outputs, and the Hugging Face cache live below ``BIAI_DATA_ROOT``.
-The environment variable is useful when running the same code on another
-machine; the cluster workspace is the default required by this project.
+On Slurm, cluster_pipeline.py sets this to a private node-local directory
+before importing the pipeline. Only compressed artifacts persist in the
+workspace. The default remains available to standalone tools.
 """
 import os
 

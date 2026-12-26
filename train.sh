@@ -5,11 +5,14 @@
 # 自动执行：normalize → split → 预训练(10ep) → Task1 微调(O2/O3)
 #           → 全池评估 → Task2 分类(x64/arm64) → 评估 → 汇总
 #
+# Dataset-1.zip 留在工作区，作业在节点 TMPDIR 中解压和处理。
+# 每阶段完成后将结果压缩到工作区 archives/，下次作业先恢复归档。
 # 幂等设计：已完成阶段自动跳过（断点续跑）；预训练重跑后，
 # 所有下游阶段（微调/评估/Task2）按时间戳自动重跑。
 # 中断后重新执行本脚本即可从断点继续。
 #
 # 用法：
+#   mkdir -p logs && sbatch containers/build.sh  # 首次运行或依赖变更后构建镜像，等作业成功再提交训练
 #   sbatch train.sh                  # 集群完整训练（推荐）
 #   sbatch train.sh --resume         # 超时/取消后按完成标记续跑旧实验
 #   sbatch train.sh --force pretrain # 强制重跑某阶段
@@ -46,10 +49,8 @@ export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:False"
 # per sequence pair (millions of lines) even though truncation is intentional.
 export TRANSFORMERS_VERBOSITY="error"
 
-DATA_ROOT="/hnvme/workspace/b271dd13-biai"
-export BIAI_DATA_ROOT="$DATA_ROOT"
-OUTPUT_DIR="$DATA_ROOT/outputs"
-LOG_DIR="$PWD/logs"
+export BIAI_DATA_ROOT="/hnvme/workspace/b271dd13-biai"
+LOG_DIR="$PWD/logs/$SLURM_JOB_ID"
 export BIAI_LOG_DIR="$LOG_DIR"
 mkdir -p "$LOG_DIR"
 STAMP="$(date +%Y%m%d-%H%M%S)"
@@ -76,8 +77,5 @@ echo "[train.sh] PYTORCH_CUDA_ALLOC_CONF=$PYTORCH_CUDA_ALLOC_CONF"
 echo "[train.sh] 当前为完整训练 split；总时长将显著高于旧版 5% 抽样配置，请按日志观察"
 echo "[train.sh] 中断后重跑本脚本即断点续跑"
 
-# 清理 datasets 缓存残留锁（进程被强杀后可能遗留，导致 load_dataset 卡死）
-find "$OUTPUT_DIR/cache" -name "*.lock" -delete 2>/dev/null || true
-
-# pipeline.py 自带幂等跳过与汇总打印；tee 同时落盘
-uv run python -u pipeline.py "$@" 2>&1 | tee "$LOG_FILE"
+# 缓存为作业私有，不需要清理其他作业的锁。
+./containers/python.sh -u cluster_pipeline.py "$@" 2>&1 | tee "$LOG_FILE"

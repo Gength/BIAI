@@ -55,6 +55,6 @@ run_stage() {
     echo "[stress] done $stage"
 }
 
-run_stage pretrain uv run python tests/stress_gpu_pretrain_batch.py
-run_stage task1 uv run python tests/stress_gpu_batch.py --nodes 1000 --pairs 10
-run_stage task2 uv run python tests/stress_gpu_task2_batch.py --nodes 1000 --graphs 10
+run_stage pretrain ./containers/python.sh tests/stress_gpu_pretrain_batch.py
+run_stage task1 ./containers/python.sh tests/stress_gpu_batch.py --nodes 1000 --pairs 10
+run_stage task2 ./containers/python.sh tests/stress_gpu_task2_batch.py --nodes 1000 --graphs 10
